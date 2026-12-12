@@ -34,6 +34,23 @@ import type {
 } from './types'
 
 /**
+ * v31.42：课堂活动「读快照 → 判重 → 写库」串行锁。
+ * 原实现里「进页面预生成」与「完成上课生成」两条路径各自 toArray() 读快照后
+ * 都有 await 间隙，并发时会双双判定「今天无活动」而各写一条 → 重复活动。
+ * 这里把两条路径（以及历史清理）统一包进同一条 Promise 链，
+ * 使整个「读-判-写」临界区互斥，从根本上消除并发重复。
+ */
+let classActivityChain: Promise<unknown> = Promise.resolve()
+function withClassActivityLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = classActivityChain.then(fn, fn)
+  classActivityChain = run.then(
+    () => undefined,
+    () => undefined,
+  )
+  return run
+}
+
+/**
  * 归一化后的课堂规则：库规则引用 or 旧版内嵌规则，引擎只认这个形状。
  * 结构与持久化快照 `ClassRuleSnapshotItem`（types.ts）完全一致，
  * 因此 `resolveClassRules`（优先读快照时可把快照数组直接当 ResolvedClassRule[] 返回）。
@@ -577,6 +594,12 @@ export interface EnsureClassActivityResult {
 export async function ensureTodayClassActivities(
   dayAt: number = Date.now(),
 ): Promise<EnsureClassActivityResult> {
+  return withClassActivityLock(() => ensureTodayClassActivitiesInner(dayAt))
+}
+
+async function ensureTodayClassActivitiesInner(
+  dayAt: number,
+): Promise<EnsureClassActivityResult> {
   const dayStart = startOfDay(new Date(dayAt)).getTime()
   const [groups, members, activities, courses] = await Promise.all([
     db.groups.toArray(),
@@ -701,6 +724,16 @@ export async function ensureAutoClassActivityForCourse(input: {
   /** 活动标题（会加「课堂积分 · 」前缀） */
   title: string
 }): Promise<{ created: boolean; activityId?: string }> {
+  return withClassActivityLock(() => ensureAutoClassActivityForCourseInner(input))
+}
+
+async function ensureAutoClassActivityForCourseInner(input: {
+  courseId: string
+  groupId: string | null
+  activityDate: number
+  studentIds: string[]
+  title: string,
+}): Promise<{ created: boolean; activityId?: string }> {
   if (!input.groupId) return { created: false }
   const g = await db.groups.get(input.groupId)
   if (!g || g.deletedAt) return { created: false }
@@ -788,4 +821,65 @@ export async function ensureAutoClassActivityForCourse(input: {
     ),
   )
   return { created: true, activityId: activity.id }
+}
+
+
+/**
+ * v31.42：幂等清理「同班课同一天」重复存活的自动课堂积分活动。
+ *
+ * 背景：旧版并发竞态已经产生过一批重复活动（同一节课两条，一条 0 分空壳、
+ * 一条实际记分）。单纯加锁只能防新增，历史重复需要一次性清理。
+ *
+ * 规则：
+ *  - 只处理 auto === true 且有 groupId + activityDate 的活动；手动新建一律不动；
+ *  - 按 (groupId, activityDate) 分组，组内只有 1 条则跳过；
+ *  - 多条时保留「得分最高」那条（分相同则创建时间最早），其余按 revert 软删，
+ *    走 deleteClassActivity 连带冲销其积分流水，不留脏分；
+ *  - 全程走同一把串行锁，避免与「完成上课」生成并发；幂等，重复执行无副作用。
+ *
+ * @returns 清理掉的活动数
+ */
+export async function purgeDuplicateClassActivities(): Promise<number> {
+  return withClassActivityLock(async () => {
+    const [allActivities, allRecords] = await Promise.all([
+      db.classActivities.toArray(),
+      db.classActivityRecords.toArray(),
+    ])
+
+    // activityId → 该活动已发分合计（只看存活记录）
+    const scoreById = new Map<string, number>()
+    for (const r of allRecords) {
+      if (r.deletedAt) continue
+      scoreById.set(
+        r.activityId,
+        (scoreById.get(r.activityId) ?? 0) + (Number(r.pointsAwarded) || 0),
+      )
+    }
+
+    const groups = new Map<string, ClassActivity[]>()
+    for (const a of allActivities) {
+      if (a.deletedAt || a.auto !== true || !a.groupId || a.activityDate == null) continue
+      const key = `${a.groupId}::${a.activityDate}`
+      const arr = groups.get(key) ?? []
+      arr.push(a)
+      groups.set(key, arr)
+    }
+
+    let removed = 0
+    for (const arr of groups.values()) {
+      if (arr.length <= 1) continue
+      const sorted = [...arr].sort((x, y) => {
+        const sx = scoreById.get(x.id) ?? 0
+        const sy = scoreById.get(y.id) ?? 0
+        if (sx !== sy) return sy - sx
+        return (x.createdAt ?? 0) - (y.createdAt ?? 0)
+      })
+      // 保留 sorted[0]，其余软删（revert 语义：允许重新完成时重建）
+      for (const dup of sorted.slice(1)) {
+        await deleteClassActivity(dup, allRecords, { reason: 'revert' })
+        removed++
+      }
+    }
+    return removed
+  })
 }

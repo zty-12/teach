@@ -35,7 +35,6 @@ import {
   buildSnapshotForRuleIds,
   defaultClassRuleIds,
   deleteClassActivity,
-  ensureTodayClassActivities,
   manualIdsOf,
   resolveClassRules,
   setActivityRuleOutcome,
@@ -61,7 +60,8 @@ import { RulePicker } from '@/components/RulePicker'
  *    （如「熟练 +1」+「主动 +1」= +2）。**没有任何自动条件**（不再有过关 / 名次 / 档位自动求值）；
  *  - 计分只认「该生选中的规则 id 列表（manualRuleIds）」，规则分值之和即得分；
  *  - 行末「撤销」清空该生全部已选规则，回到 0 分；
- *  - 按班课排课时间，当天自动生成活动（沿用当前启用的课堂规则）。
+ *  - v31.42：取消「进页面按排课预生成」，课堂活动只在完成上课时自动生成，
+ *    避免两条生成路径并发各自写库造成重复。
  *  - 旧版「过关 / 名次」等自动计分已在 v30.8 迁移（db.ts v16）全部清零，之后完全由老师手动判定。
  */
 export default function ClassPointsView() {
@@ -78,16 +78,8 @@ export default function ClassPointsView() {
   const [showCreate, setShowCreate] = useState(false)
   // v31.1：默认全部折叠（避免多个活动把页面拉得很长），点击卡头展开
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set())
-  const autoRan = useRef(false)
   // v29：正在处理中的活动 id（活动级提交锁，防并发改判导致名次错乱）
   const processingRef = useRef(new Set<string>())
-
-  // 进入页面时，按班课排课补齐「今天」的课堂活动（幂等，一次挂载只跑一次）
-  useEffect(() => {
-    if (autoRan.current) return
-    autoRan.current = true
-    void ensureTodayClassActivities()
-  }, [])
 
   const liveActivities = useMemo(
     () =>
@@ -241,7 +233,7 @@ export default function ClassPointsView() {
         />
         <div className="px-4 pb-3 text-[12px] text-text-3 flex items-center gap-1.5">
           <Zap size={12} className="text-accent" />
-          班课有排课时会按当天自动生成活动（沿用当前启用的课堂规则），也可手动新建
+          完成上课时会自动生成当天的课堂积分活动，也可手动新建
         </div>
       </Card>
 
@@ -249,7 +241,7 @@ export default function ClassPointsView() {
         <EmptyState
           icon={<Trophy size={22} />}
           title="还没有课堂活动"
-          description="点击「新建活动」创建背诵检查等活动；若班课今天有课，打开本页会自动生成"
+          description="点击「新建活动」创建背诵检查等活动；完成上课后会自动生成当天的课堂积分活动"
         />
       ) : (
         liveActivities.map((activity) => (

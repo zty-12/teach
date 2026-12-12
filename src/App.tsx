@@ -7,6 +7,7 @@ import { purgeTombstones } from '@/lib/sync'
 import { ensureCheckInRuleBindings, purgeMakeupAutoCheckInTasks } from '@/lib/points'
 import { purgeMakeupCourseFeedbacks } from '@/lib/makeupFeedback'
 import { applyLegacyStopDates } from '@/lib/stopDateMigration'
+import { purgeDuplicateClassActivities } from '@/lib/classPoints'
 import AppShell from '@/components/layout/AppShell'
 import DashboardPage from '@/pages/Dashboard'
 import StudentsPage from '@/pages/Students'
@@ -36,7 +37,8 @@ export default function App() {
   //  2) 旧打卡任务固化 ruleIds（否则之后新增规则会追溯影响历史积分）；
   //  3) v31.36：清理历史「补课课程」自动生成的打卡任务（幂等，软删可推云端）；
   //  4) v31.37：清理历史「补课课程」的课后反馈（幂等，软删可推云端）；
-  //  5) v31.41：补录历史停课起始日（幂等，仅对名单里还没有日期的学生生效）。
+  //  5) v31.41：补录历史停课起始日（幂等，仅对名单里还没有日期的学生生效）；
+  //  6) v31.42：清理历史重复的自动课堂积分活动（幂等，保留有积分那条）。
   useEffect(() => {
     if (!loaded) return
     if (!isSupabaseConfigured(useSettings.getState().settings)) {
@@ -46,6 +48,7 @@ export default function App() {
     void purgeMakeupAutoCheckInTasks()
     void purgeMakeupCourseFeedbacks()
     void applyLegacyStopDates()
+    void purgeDuplicateClassActivities()
   }, [loaded])
 
   if (!loaded) {
